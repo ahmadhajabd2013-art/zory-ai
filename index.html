@@ -1,0 +1,668 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Orbital Devourer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at center, #0e1830 0%, #04070f 70%);
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: crosshair;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <script>
+    "use strict";
+
+    const BALANCE = {
+      maxDt: 0.033,
+      baseXP: 20,
+      xpGrowth: 1.32,
+      player: {
+        radius: 14,
+        speed: 220,
+        radiusPerLevel: 1.8,
+        speedPerLevel: 4,
+        hitCooldown: 0.7,
+        hitXPDropRatio: 0.08
+      },
+      neutral: {
+        baseSpawnInterval: 0.55,
+        minRadius: 4,
+        maxRadius: 22,
+        driftSpeed: 28
+      },
+      enemy: {
+        baseSpawnInterval: 1.9,
+        minRadius: 10,
+        maxRadius: 32,
+        baseSpeed: 60,
+        speedPerLevel: 2,
+        sizePerLevel: 0.8,
+        contactDamageXP: 22,
+        dropBase: 3
+      },
+      orbit: {
+        unlockLevel: 5,
+        baseRadius: 48,
+        radiusStep: 7,
+        basePlanetRadius: 6,
+        radiusScalePerLevel: 0.22,
+        angularVelocity: 2.2,
+        maxPlanets: 7
+      },
+      projectile: {
+        speed: 430,
+        life: 2.2,
+        impactRadiusScale: 1.6,
+      },
+      stone: {
+        radius: 4,
+        drag: 0.98,
+        magnetRadius: 130,
+        collectRadius: 18,
+        magnetForce: 420,
+      },
+      boss: {
+        level: 12,
+        spawnRadius: 110,
+        hp: 280,
+        pullForce: 320,
+        pulseEvery: 4,
+        pulseDuration: 1.1,
+        pulseTelegraph: 0.75,
+      },
+    };
+
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+    const mouse = { x: 0, y: 0, active: false };
+    const keys = new Set();
+
+    let width = 0;
+    let height = 0;
+
+    function resize() {
+      width = window.innerWidth;
+      height = window.innerHeight;
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    class Entity {
+      constructor(x, y, radius) {
+        this.x = x;
+        this.y = y;
+        this.radius = radius;
+        this.vx = 0;
+        this.vy = 0;
+        this.dead = false;
+      }
+      update(dt) {
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+      }
+      wrap() {
+        if (this.x < -this.radius) this.x = width + this.radius;
+        if (this.x > width + this.radius) this.x = -this.radius;
+        if (this.y < -this.radius) this.y = height + this.radius;
+        if (this.y > height + this.radius) this.y = -this.radius;
+      }
+    }
+
+    class Player extends Entity {
+      constructor(x, y) {
+        super(x, y, BALANCE.player.radius);
+        this.level = 1;
+        this.xp = 0;
+        this.speed = BALANCE.player.speed;
+        this.planets = [];
+        this.hitTimer = 0;
+        this.collectFlash = 0;
+      }
+      xpToNext() {
+        return Math.floor(BALANCE.baseXP * Math.pow(BALANCE.xpGrowth, this.level - 1));
+      }
+      gainXP(amount) {
+        this.xp += amount;
+        while (this.xp >= this.xpToNext()) {
+          this.xp -= this.xpToNext();
+          this.level++;
+          this.radius += BALANCE.player.radiusPerLevel;
+          this.speed += BALANCE.player.speedPerLevel;
+          if (this.level >= BALANCE.orbit.unlockLevel) this.growOrbit(1);
+        }
+      }
+      growOrbit(count) {
+        const maxPlanets = Math.min(BALANCE.orbit.maxPlanets, 1 + Math.floor((this.level - BALANCE.orbit.unlockLevel) / 2) + 2);
+        for (let i = 0; i < count && this.planets.length < maxPlanets; i++) {
+          this.planets.push({ angle: Math.random() * Math.PI * 2 });
+        }
+      }
+      loseXP(amount) {
+        this.xp = Math.max(0, this.xp - amount);
+      }
+      update(dt, input) {
+        this.hitTimer = Math.max(0, this.hitTimer - dt);
+        this.collectFlash = Math.max(0, this.collectFlash - dt * 2);
+        const mag = Math.hypot(input.dx, input.dy) || 1;
+        this.vx = (input.dx / mag) * this.speed;
+        this.vy = (input.dy / mag) * this.speed;
+        if (!input.dx && !input.dy) {
+          this.vx = 0;
+          this.vy = 0;
+        }
+        super.update(dt);
+        this.x = Math.max(this.radius, Math.min(width - this.radius, this.x));
+        this.y = Math.max(this.radius, Math.min(height - this.radius, this.y));
+        const orbitR = BALANCE.orbit.baseRadius + this.level * BALANCE.orbit.radiusStep * 0.22;
+        this.planets.forEach((planet, idx) => {
+          planet.angle += (BALANCE.orbit.angularVelocity + idx * 0.18) * dt;
+          planet.orbitRadius = orbitR + idx * 11;
+        });
+      }
+      canTakeHit() {
+        return this.hitTimer <= 0;
+      }
+      takeHit() {
+        this.hitTimer = BALANCE.player.hitCooldown;
+      }
+      planetRadius() {
+        return BALANCE.orbit.basePlanetRadius + this.level * BALANCE.orbit.radiusScalePerLevel;
+      }
+      popPlanetToFire() {
+        if (!this.planets.length) return null;
+        return this.planets.pop();
+      }
+    }
+
+    class Neutral extends Entity {
+      constructor(x, y, radius) {
+        super(x, y, radius);
+        const a = Math.random() * Math.PI * 2;
+        this.vx = Math.cos(a) * BALANCE.neutral.driftSpeed;
+        this.vy = Math.sin(a) * BALANCE.neutral.driftSpeed;
+      }
+      draw() {
+        ctx.fillStyle = "#8fc3ff";
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    class Enemy extends Entity {
+      constructor(x, y, radius, speed) {
+        super(x, y, radius);
+        this.speed = speed;
+        this.hp = Math.ceil(radius * 1.2);
+      }
+      update(dt, player) {
+        const dx = player.x - this.x;
+        const dy = player.y - this.y;
+        const d = Math.hypot(dx, dy) || 1;
+        this.vx = (dx / d) * this.speed;
+        this.vy = (dy / d) * this.speed;
+        super.update(dt);
+      }
+      draw() {
+        ctx.fillStyle = "#ff6c7d";
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    class Projectile extends Entity {
+      constructor(x, y, radius, dirX, dirY, power) {
+        super(x, y, radius);
+        this.vx = dirX * BALANCE.projectile.speed;
+        this.vy = dirY * BALANCE.projectile.speed;
+        this.life = BALANCE.projectile.life;
+        this.power = power;
+      }
+      update(dt) {
+        super.update(dt);
+        this.life -= dt;
+        if (this.life <= 0) this.dead = true;
+      }
+      draw() {
+        ctx.fillStyle = "#ffe990";
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    class Stone extends Entity {
+      constructor(x, y, value) {
+        super(x, y, BALANCE.stone.radius);
+        this.value = value;
+        const a = Math.random() * Math.PI * 2;
+        const speed = 50 + Math.random() * 90;
+        this.vx = Math.cos(a) * speed;
+        this.vy = Math.sin(a) * speed;
+      }
+      update(dt, player) {
+        const dx = player.x - this.x;
+        const dy = player.y - this.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        if (dist < BALANCE.stone.magnetRadius) {
+          const force = BALANCE.stone.magnetForce * (1 - dist / BALANCE.stone.magnetRadius);
+          this.vx += (dx / dist) * force * dt;
+          this.vy += (dy / dist) * force * dt;
+        }
+        this.vx *= BALANCE.stone.drag;
+        this.vy *= BALANCE.stone.drag;
+        super.update(dt);
+      }
+      draw() {
+        ctx.fillStyle = "#6fffdc";
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    class Boss extends Entity {
+      constructor() {
+        super(width / 2, height / 2, BALANCE.boss.spawnRadius);
+        this.hp = BALANCE.boss.hp;
+        this.pulseTimer = BALANCE.boss.pulseEvery;
+        this.pulseLeft = 0;
+        this.telegraph = 0;
+      }
+      update(dt, player) {
+        this.pulseTimer -= dt;
+        if (this.pulseTimer <= 0 && this.pulseLeft <= 0 && this.telegraph <= 0) {
+          this.telegraph = BALANCE.boss.pulseTelegraph;
+          this.pulseTimer = BALANCE.boss.pulseEvery;
+        }
+        if (this.telegraph > 0) {
+          this.telegraph -= dt;
+          if (this.telegraph <= 0) this.pulseLeft = BALANCE.boss.pulseDuration;
+        }
+        if (this.pulseLeft > 0) {
+          this.pulseLeft -= dt;
+          const dx = this.x - player.x;
+          const dy = this.y - player.y;
+          const d = Math.max(30, Math.hypot(dx, dy));
+          const pull = BALANCE.boss.pullForce / (d * 0.02);
+          player.x += (dx / d) * pull * dt;
+          player.y += (dy / d) * pull * dt;
+        }
+      }
+      draw() {
+        const grd = ctx.createRadialGradient(this.x, this.y, this.radius * 0.1, this.x, this.y, this.radius);
+        grd.addColorStop(0, "#1b0f26");
+        grd.addColorStop(1, "#000");
+        ctx.fillStyle = grd;
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (this.telegraph > 0) {
+          ctx.strokeStyle = "rgba(180,120,255,0.75)";
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.arc(this.x, this.y, this.radius + 38 + (1 - this.telegraph / BALANCE.boss.pulseTelegraph) * 34, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+    }
+
+    const game = {
+      state: "start",
+      player: new Player(width / 2, height / 2),
+      neutral: [],
+      enemies: [],
+      stones: [],
+      projectiles: [],
+      boss: null,
+      timers: { neutral: 0, enemy: 0 },
+      last: performance.now(),
+      message: "",
+    };
+
+    function randomSpawnEdge() {
+      const side = Math.floor(Math.random() * 4);
+      if (side === 0) return { x: -30, y: Math.random() * height };
+      if (side === 1) return { x: width + 30, y: Math.random() * height };
+      if (side === 2) return { x: Math.random() * width, y: -30 };
+      return { x: Math.random() * width, y: height + 30 };
+    }
+
+    function spawnNeutral() {
+      const pos = randomSpawnEdge();
+      const maxR = BALANCE.neutral.maxRadius + game.player.level * 0.7;
+      const radius = BALANCE.neutral.minRadius + Math.random() * (maxR - BALANCE.neutral.minRadius);
+      game.neutral.push(new Neutral(pos.x, pos.y, radius));
+    }
+
+    function spawnEnemy() {
+      const pos = randomSpawnEdge();
+      const levelScale = game.player.level - 1;
+      const minR = BALANCE.enemy.minRadius + levelScale * 0.4;
+      const maxR = BALANCE.enemy.maxRadius + levelScale * BALANCE.enemy.sizePerLevel;
+      const radius = minR + Math.random() * (maxR - minR);
+      const speed = BALANCE.enemy.baseSpeed + levelScale * BALANCE.enemy.speedPerLevel + Math.random() * 16;
+      game.enemies.push(new Enemy(pos.x, pos.y, radius, speed));
+    }
+
+    function spawnStones(x, y, amount) {
+      for (let i = 0; i < amount; i++) {
+        const value = 2 + Math.floor(Math.random() * 5);
+        game.stones.push(new Stone(x, y, value));
+      }
+    }
+
+    function launchPlanetAttack() {
+      if (game.state !== "playing") return;
+      const planet = game.player.popPlanetToFire();
+      if (!planet) return;
+      const tx = mouse.active ? mouse.x : game.player.x + 1;
+      const ty = mouse.active ? mouse.y : game.player.y;
+      let dx = tx - game.player.x;
+      let dy = ty - game.player.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      dx /= dist;
+      dy /= dist;
+      const radius = game.player.planetRadius();
+      const power = 12 + game.player.level * 2;
+      const p = new Projectile(game.player.x + dx * (game.player.radius + radius), game.player.y + dy * (game.player.radius + radius), radius, dx, dy, power);
+      game.projectiles.push(p);
+    }
+
+    function collide(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y) < a.radius + b.radius;
+    }
+
+    function hitPenalty(source) {
+      if (!game.player.canTakeHit()) return;
+      game.player.takeHit();
+      game.player.loseXP(BALANCE.enemy.contactDamageXP + Math.floor(source.radius));
+      spawnStones(game.player.x, game.player.y, Math.max(1, Math.floor(game.player.level * BALANCE.player.hitXPDropRatio)));
+      if (game.player.level > 1 && game.player.xp === 0) {
+        game.state = "gameover";
+        game.message = "Consumed by a larger mass.";
+      }
+    }
+
+    function handleCollisions() {
+      for (const n of game.neutral) {
+        if (n.dead || !collide(game.player, n)) continue;
+        if (n.radius < game.player.radius) {
+          n.dead = true;
+          game.player.gainXP(Math.ceil(n.radius));
+        } else {
+          hitPenalty(n);
+        }
+      }
+
+      for (const e of game.enemies) {
+        if (e.dead) continue;
+        if (collide(game.player, e)) {
+          if (e.radius < game.player.radius * 0.93) {
+            e.dead = true;
+            const gained = Math.ceil(e.radius * 1.6);
+            game.player.gainXP(gained);
+            spawnStones(e.x, e.y, BALANCE.enemy.dropBase + Math.floor(game.player.level / 4));
+          } else {
+            hitPenalty(e);
+          }
+        }
+      }
+
+      for (const p of game.projectiles) {
+        if (p.dead) continue;
+        for (const e of game.enemies) {
+          if (e.dead) continue;
+          if (Math.hypot(p.x - e.x, p.y - e.y) <= p.radius * BALANCE.projectile.impactRadiusScale + e.radius) {
+            e.hp -= p.power;
+            p.dead = true;
+            if (e.hp <= 0) {
+              e.dead = true;
+              spawnStones(e.x, e.y, BALANCE.enemy.dropBase + Math.floor(Math.random() * 4));
+            }
+            break;
+          }
+        }
+        if (game.boss && !game.boss.dead && !p.dead && collide(p, game.boss)) {
+          game.boss.hp -= p.power;
+          p.dead = true;
+          spawnStones(p.x, p.y, 2);
+          if (game.boss.hp <= 0) {
+            game.boss.dead = true;
+            game.state = "won";
+            game.message = "Singularity collapsed. You win!";
+          }
+        }
+      }
+
+      for (const s of game.stones) {
+        if (s.dead) continue;
+        if (Math.hypot(s.x - game.player.x, s.y - game.player.y) < BALANCE.stone.collectRadius + game.player.radius) {
+          s.dead = true;
+          game.player.gainXP(s.value);
+          game.player.collectFlash = 1;
+        }
+      }
+    }
+
+    function cleanArrays() {
+      [game.neutral, game.enemies, game.stones, game.projectiles].forEach(list => {
+        for (let i = list.length - 1; i >= 0; i--) if (list[i].dead) list.splice(i, 1);
+      });
+    }
+
+    function readInput() {
+      return {
+        dx: (keys.has("KeyD") ? 1 : 0) - (keys.has("KeyA") ? 1 : 0),
+        dy: (keys.has("KeyS") ? 1 : 0) - (keys.has("KeyW") ? 1 : 0),
+      };
+    }
+
+    function startGame() {
+      game.state = "playing";
+      game.player = new Player(width / 2, height / 2);
+      game.neutral = [];
+      game.enemies = [];
+      game.stones = [];
+      game.projectiles = [];
+      game.boss = null;
+      game.timers = { neutral: 0, enemy: 0 };
+      game.message = "";
+      for (let i = 0; i < 16; i++) spawnNeutral();
+    }
+
+    function update(dt) {
+      if (game.state !== "playing") return;
+
+      const input = readInput();
+      game.player.update(dt, input);
+      const levelFactor = game.player.level - 1;
+
+      game.timers.neutral -= dt;
+      game.timers.enemy -= dt;
+      const neutralInterval = Math.max(0.18, BALANCE.neutral.baseSpawnInterval - levelFactor * 0.016);
+      const enemyInterval = Math.max(0.52, BALANCE.enemy.baseSpawnInterval - levelFactor * 0.08);
+
+      if (game.timers.neutral <= 0) {
+        game.timers.neutral = neutralInterval;
+        spawnNeutral();
+      }
+      if (game.timers.enemy <= 0) {
+        game.timers.enemy = enemyInterval;
+        spawnEnemy();
+      }
+
+      if (!game.boss && game.player.level >= BALANCE.boss.level) {
+        game.boss = new Boss();
+      }
+
+      game.neutral.forEach(n => { n.update(dt); n.wrap(); });
+      game.enemies.forEach(e => e.update(dt, game.player));
+      game.stones.forEach(s => s.update(dt, game.player));
+      game.projectiles.forEach(p => p.update(dt));
+      if (game.boss && !game.boss.dead) game.boss.update(dt, game.player);
+
+      handleCollisions();
+      cleanArrays();
+    }
+
+    function drawOrbiters() {
+      if (game.player.level < BALANCE.orbit.unlockLevel) return;
+      const radius = game.player.planetRadius();
+      ctx.fillStyle = "#ffd166";
+      for (const p of game.player.planets) {
+        const x = game.player.x + Math.cos(p.angle) * p.orbitRadius;
+        const y = game.player.y + Math.sin(p.angle) * p.orbitRadius;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function renderBackground() {
+      ctx.clearRect(0, 0, width, height);
+      ctx.fillStyle = "rgba(255,255,255,0.12)";
+      for (let i = 0; i < 60; i++) {
+        const x = (i * 97.31) % width;
+        const y = (i * 53.17) % height;
+        ctx.fillRect(x, y, 1.4, 1.4);
+      }
+    }
+
+    function renderUI() {
+      const p = game.player;
+      const xpNeed = p.xpToNext();
+      const barW = 260;
+      const ratio = Math.min(1, p.xp / xpNeed);
+
+      ctx.fillStyle = "rgba(0,0,0,0.45)";
+      ctx.fillRect(18, 18, 320, 112);
+      ctx.fillStyle = "#fff";
+      ctx.font = "600 15px Inter, sans-serif";
+      ctx.fillText(`Level ${p.level}`, 30, 44);
+      ctx.font = "13px Inter, sans-serif";
+      ctx.fillText(`Orbit Planets: ${p.planets.length}`, 30, 64);
+      ctx.fillText(`XP ${Math.floor(p.xp)} / ${xpNeed}`, 30, 84);
+
+      ctx.fillStyle = "#1c2235";
+      ctx.fillRect(30, 94, barW, 14);
+      ctx.fillStyle = p.collectFlash > 0 ? "#8effdb" : "#7ca9ff";
+      ctx.fillRect(30, 94, barW * ratio, 14);
+
+      if (game.boss && !game.boss.dead) {
+        const bw = 360;
+        const bh = 18;
+        const x = width / 2 - bw / 2;
+        const y = 20;
+        ctx.fillStyle = "rgba(0,0,0,0.55)";
+        ctx.fillRect(x - 8, y - 8, bw + 16, bh + 16);
+        ctx.fillStyle = "#442238";
+        ctx.fillRect(x, y, bw, bh);
+        ctx.fillStyle = "#ff5d83";
+        ctx.fillRect(x, y, bw * Math.max(0, game.boss.hp / BALANCE.boss.hp), bh);
+        ctx.fillStyle = "#fff";
+        ctx.fillText("Black Hole Core", x + 110, y + 14);
+      }
+
+      ctx.fillStyle = "rgba(0,0,0,0.38)";
+      ctx.fillRect(width - 260, 18, 240, 104);
+      ctx.fillStyle = "#dce8ff";
+      ctx.font = "12px Inter, sans-serif";
+      ctx.fillText("Controls:", width - 246, 42);
+      ctx.fillText("WASD - Move", width - 246, 62);
+      ctx.fillText("Mouse - Aim", width - 246, 78);
+      ctx.fillText("Space / Click - Launch planet", width - 246, 96);
+      ctx.fillText("Consume smaller masses only", width - 246, 112);
+    }
+
+    function renderStateOverlay() {
+      if (game.state === "playing") return;
+      ctx.fillStyle = "rgba(0,0,0,0.6)";
+      ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = "#fff";
+      ctx.textAlign = "center";
+      ctx.font = "700 42px Inter, sans-serif";
+      const heading = game.state === "start" ? "Orbital Devourer" : game.state === "won" ? "Victory" : "Game Over";
+      ctx.fillText(heading, width / 2, height / 2 - 56);
+      ctx.font = "17px Inter, sans-serif";
+      if (game.message) ctx.fillText(game.message, width / 2, height / 2 - 20);
+      ctx.fillText("Grow by consuming smaller masses, unlock orbiters, and defeat the black hole.", width / 2, height / 2 + 10);
+      ctx.fillText("Press Enter to start/restart", width / 2, height / 2 + 40);
+      ctx.textAlign = "left";
+    }
+
+    function render() {
+      renderBackground();
+
+      game.neutral.forEach(n => n.draw());
+      game.stones.forEach(s => s.draw());
+      game.enemies.forEach(e => e.draw());
+      game.projectiles.forEach(p => p.draw());
+      if (game.boss && !game.boss.dead) game.boss.draw();
+
+      drawOrbiters();
+      ctx.fillStyle = game.player.hitTimer > 0 ? "#ffafb7" : "#7fd4ff";
+      ctx.beginPath();
+      ctx.arc(game.player.x, game.player.y, game.player.radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      renderUI();
+      renderStateOverlay();
+    }
+
+    function loop(now) {
+      const dt = Math.min(BALANCE.maxDt, (now - game.last) / 1000);
+      game.last = now;
+      update(dt);
+      render();
+      requestAnimationFrame(loop);
+    }
+
+    window.addEventListener("keydown", (e) => {
+      keys.add(e.code);
+      if (e.code === "Space") {
+        e.preventDefault();
+        launchPlanetAttack();
+      }
+      if (e.code === "Enter" && game.state !== "playing") startGame();
+    });
+
+    window.addEventListener("keyup", (e) => keys.delete(e.code));
+    canvas.addEventListener("mousemove", (e) => {
+      mouse.x = e.clientX;
+      mouse.y = e.clientY;
+      mouse.active = true;
+    });
+    canvas.addEventListener("mousedown", () => launchPlanetAttack());
+
+    requestAnimationFrame((t) => {
+      game.last = t;
+      loop(t);
+    });
+  </script>
+</body>
+</html>
